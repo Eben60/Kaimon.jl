@@ -14,6 +14,9 @@ function _mirror_print(f::Function)
     end
 end
 
+const _LAST_RESULT = Ref{Any}(nothing)
+
+
 function gate_eval(code::String; _mod::Module = Main, display_code::String = code)
     lock(GATE_LOCK)
     try
@@ -44,23 +47,59 @@ function gate_eval(code::String; _mod::Module = Main, display_code::String = cod
         # on the interactive thread). Async evals run on default-pool threads
         # via Threads.@spawn — call_on_backend would deadlock because the
         # REPL backend is occupied by the user's interactive session.
+        # REPL backend is occupied by the user's interactive session.
         on_interactive = Threads.threadpool(Threads.threadid()) === :interactive
-        if has_repl && on_interactive
-            result = REPL.call_on_backend(() -> _eval_with_capture(expr), backend)
-            # call_on_backend returns (value, iserr) Pair or NamedTuple
-            val = if result isa Pair
-                result.first
-            elseif result isa Tuple && length(result) == 2
-                result[1]
-            else
-                result
+        if false
+            # Temporarily remove VSCodeServer's AST transform to prevent deadlock
+            vscode_idx = nothing
+            vscode_xf = nothing
+            if hasproperty(backend, :ast_transforms)
+                vscode_idx = findfirst(xf -> occursin("VSCodeServer", string(xf)), backend.ast_transforms)
+                if vscode_idx !== nothing
+                    vscode_xf = backend.ast_transforms[vscode_idx]
+                    deleteat!(backend.ast_transforms, vscode_idx)
+                end
             end
-            _maybe_echo_result(val)
-            return val
+
+            try
+                ast_expr = :(KaimonGate._LAST_RESULT[] = KaimonGate._eval_with_capture($(QuoteNode(expr))); nothing)
+                put!(backend.repl_channel, (ast_expr, true))      # true = show_value (not -1, not 2)
+                take!(backend.response_channel)                   # take from correct response channel
+                result = KaimonGate._LAST_RESULT[]
+                val = if result isa Pair
+                    result.first
+                elseif result isa Tuple && length(result) == 2
+                    result[1]
+                else
+                    result
+                end
+                _maybe_echo_result(val)
+                return val
+            finally
+                if hasproperty(backend, :ast_transforms) && vscode_idx !== nothing
+                    insert!(backend.ast_transforms, vscode_idx, vscode_xf)
+                end
+            end
         else
-            val = _eval_with_capture(expr)
-            _maybe_echo_result(val)
-            return val
+            vscode_displays = Any[]
+            for (i, d) in enumerate(Base.Multimedia.displays)
+                if occursin("VSCodeServer", string(typeof(d)))
+                    push!(vscode_displays, (i, d))
+                end
+            end
+            for (i, d) in reverse(vscode_displays)
+                deleteat!(Base.Multimedia.displays, i)
+            end
+            
+            try
+                val = _eval_with_capture(expr)
+                _maybe_echo_result(val)
+                return val
+            finally
+                for (i, d) in vscode_displays
+                    insert!(Base.Multimedia.displays, i, d)
+                end
+            end
         end
     catch e
         return (

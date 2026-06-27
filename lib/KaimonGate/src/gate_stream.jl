@@ -369,8 +369,12 @@ function _eval_with_capture(expr)
     autoimported = Symbol[]
     try
         # Apply REPL ast_transforms (Revise, softscope, etc.)
-        if isdefined(Base, :active_repl_backend) && Base.active_repl_backend !== nothing
+        if isdefined(Base, :active_repl_backend) && Base.active_repl_backend !== nothing && hasproperty(Base.active_repl_backend, :ast_transforms)
             for xf in Base.active_repl_backend.ast_transforms
+                # Skip VSCodeServer's transform to avoid deadlocks when already on the backend
+                if occursin("VSCodeServer", string(xf))
+                    continue
+                end
                 expr = Base.invokelatest(xf, expr)
             end
         end
